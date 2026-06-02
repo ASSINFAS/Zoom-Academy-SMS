@@ -1,0 +1,8 @@
+{
+  "name": "Zoom Academy School Management System",
+  "description": "Enterprise-grade School Management System with academic, financial, attendance, schedules, and user-role portals.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

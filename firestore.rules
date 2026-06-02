@@ -1,0 +1,185 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global Safety Net - Default Deny Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 3. Path Variable & ID Poisoning Guards
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Checking roles securely via exists() on the users collection.
+    // To prevent self-assigned privileges:
+    function isRole(role) {
+      return isSignedIn() && 
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == role;
+    }
+
+    function isManagement() {
+      return isRole('super_admin') || isRole('school_owner') || isRole('principal') || isRole('vice_principal');
+    }
+
+    function isStaff() {
+      return isManagement() || isRole('teacher') || isRole('accountant') || isRole('librarian') || isRole('hostel_manager') || isRole('staff');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // 2. Validation Blueprints - Strict Map Schema Helpers
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'name', 'role', 'createdAt']) &&
+             data.keys().size() == 5 &&
+             data.uid is string && data.uid.size() <= 128 &&
+             data.email is string && data.email.size() <= 150 &&
+             data.name is string && data.name.size() <= 150 &&
+             data.role is string && (
+               data.role == 'super_admin' || data.role == 'school_owner' || data.role == 'principal' ||
+               data.role == 'vice_principal' || data.role == 'teacher' || data.role == 'student' ||
+               data.role == 'parent' || data.role == 'accountant' || data.role == 'librarian' ||
+               data.role == 'hostel_manager' || data.role == 'staff'
+             );
+    }
+
+    function isValidStudent(data) {
+      return data.keys().hasAll(['id', 'name', 'admissionNo', 'classId', 'parentEmail', 'status', 'createdAt']) &&
+             data.id is string && data.id.size() <= 64 &&
+             data.name is string && data.name.size() <= 150 &&
+             data.admissionNo is string && data.admissionNo.size() <= 50 &&
+             data.classId is string && data.classId.size() <= 64 &&
+             data.parentEmail is string && data.parentEmail.size() <= 150 &&
+             data.status is string && (
+               data.status == 'active' || data.status == 'promoted' || data.status == 'transferred' || data.status == 'suspended'
+             );
+    }
+
+    function isValidTeacher(data) {
+      return data.keys().hasAll(['id', 'name', 'email', 'salary']) &&
+             data.id is string && data.id.size() <= 64 &&
+             data.name is string && data.name.size() <= 150 &&
+             data.email is string && data.email.size() <= 150 &&
+             data.salary is number && data.salary >= 0;
+    }
+
+    function isValidAttendance(data) {
+      return data.keys().hasAll(['id', 'date', 'targetId', 'targetType', 'status']) &&
+             data.id is string && data.id.size() <= 64 &&
+             data.date is string && data.date.size() == 10 &&
+             data.targetId is string && data.targetId.size() <= 128 &&
+             data.targetType is string && (data.targetType == 'student' || data.targetType == 'teacher' || data.targetType == 'staff') &&
+             data.status is string && (data.status == 'present' || data.status == 'absent' || data.status == 'excused' || data.status == 'late');
+    }
+
+    function isValidExamResult(data) {
+      return data.keys().hasAll(['id', 'studentId', 'classId', 'subjectId', 'term', 'session', 'totalScore', 'approved']) &&
+             data.id is string && data.id.size() <= 64 &&
+             data.studentId is string && data.studentId.size() <= 64 &&
+             data.classId is string && data.classId.size() <= 64 &&
+             data.subjectId is string && data.subjectId.size() <= 64 &&
+             data.term is string && data.term.size() <= 50 &&
+             data.session is string && data.session.size() <= 50 &&
+             data.totalScore is number && data.totalScore >= 0 && data.totalScore <= 100 &&
+             data.approved is bool;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['id', 'title', 'content', 'category', 'targetRoles', 'channels', 'createdAt', 'senderName', 'senderRole', 'status']) &&
+             data.id is string && data.id.size() <= 128 &&
+             data.title is string && data.title.size() <= 200 &&
+             data.content is string && data.content.size() <= 5000 &&
+             data.category is string && (data.category == 'announcement' || data.category == 'alert' || data.category == 'urgent') &&
+             data.createdAt is string &&
+             data.senderName is string && data.senderName.size() <= 150 &&
+             data.senderRole is string &&
+             data.status is string && (data.status == 'sent' || data.status == 'draft');
+    }
+
+
+    // ====== MATCH BLOCKS ======
+
+    // Users collection rules (PII Isolation and Spoofing Guard)
+    match /users/{userId} {
+      allow get: if isSignedIn() && (isOwner(userId) || isStaff());
+      allow list: if isManagement();
+      
+      // Strict role self-assignment check: user cannot assign their own role to bypass Super Admin during profile signup
+      allow create: if isSignedIn() && isOwner(userId) && isValidUserProfile(incoming()) && (
+        incoming().role == 'student' ||
+        (incoming().email == 'abubakarsinfas@gmail.com' && incoming().role == 'super_admin')
+      );
+      
+      // Management roles can update user profiles
+      allow update: if (isManagement() && isValidUserProfile(incoming())) ||
+                    (isSignedIn() && isOwner(userId) && isValidUserProfile(incoming()) && incoming().role == existing().role); // Must keep same role to prevent self promotion
+      allow delete: if isManagement();
+    }
+
+    // Students collection rules
+    match /students/{studentId} {
+      allow read: if isSignedIn() && (isStaff() || isOwner(studentId) || (isRole('parent') && incoming().parentEmail == request.auth.token.email));
+      allow write: if isManagement() && isValidStudent(incoming());
+    }
+
+    // Teachers collection rules
+    match /teachers/{teacherId} {
+      allow read: if isSignedIn() && (isStaff() || isOwner(teacherId));
+      allow write: if isManagement() && isValidTeacher(incoming());
+    }
+
+    // Classes collection
+    match /classes/{classId} {
+      allow read: if isSignedIn();
+      allow write: if isManagement();
+    }
+
+    // Attendance records
+    match /attendance/{attendanceId} {
+      allow read: if isSignedIn() && (isStaff() || isOwner(existing().targetId));
+      allow write: if isStaff() && isValidAttendance(incoming());
+    }
+
+    // Exam Results
+    match /results/{resultId} {
+      allow read: if isSignedIn() && (isStaff() || isOwner(existing().studentId));
+      
+      allow create: if (isRole('teacher') || isManagement()) && isValidExamResult(incoming());
+      
+      // Only Management can approve grades
+      allow update: if (isValidExamResult(incoming()) && (
+        (isManagement() && incoming().diff(existing()).affectedKeys().hasOnly(['approved'])) ||
+        (isRole('teacher') && existing().approved == false && incoming().diff(existing()).affectedKeys().hasOnly(['continuousAssessment', 'examScore', 'totalScore']))
+      ));
+      allow delete: if isManagement();
+    }
+
+    // Notifications collection rules
+    match /notifications/{notificationId} {
+      allow read: if isSignedIn();
+      allow write: if isManagement() && isValidNotification(incoming());
+    }
+
+    // Fallbacks
+    match /settings/{settingId} {
+      allow read: if isSignedIn();
+      allow write: if isManagement();
+    }
+  }
+}
